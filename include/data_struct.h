@@ -70,6 +70,7 @@ struct ImuData {
     float right_rpm; //右侧主机转速
     int left_gear; //左侧主机挡位
     int right_gear; //右侧主机挡位
+    bool disconnect = false; //通信断连（超过超时时间未收到新数据，由数据源判定）
 };
 
 // 电机错误状态结构体
@@ -126,7 +127,9 @@ struct InitDeviceStatus {
 //电机状态
 struct MotorStateData {
     float plate;  //当前截流板伸出量（电机转动角度）实际：0~100° 理论：0~113°
-    uint16_t alarm_code; //电机状态码
+    uint16_t alarm_code; //电机状态码（存在多个故障码时轮询上报，每个持续3秒）
+    bool stop_required = false; //当前存在需停机的故障（实时汇总，不受轮询上报影响）
+    bool home_required = false; //当前存在回零要求（118，实时汇总，不受轮询上报影响）
 };
 // 惯导状态
 struct ImuStateData

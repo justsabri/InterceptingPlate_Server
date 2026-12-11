@@ -13,6 +13,8 @@ void IMUModbusRTU::imu_start() {
 void IMUModbusRTU::imu_update_data(const ModbusData& data) {
     std::lock_guard<std::mutex> lock(data_mutex);
     AINFO<<"开始更新IMU数据";
+    // 记录本帧到达时刻，用于断连判定
+    last_update_ = std::chrono::steady_clock::now();
     // 更新姿态数据
     current_data.roll = data.rollAngle;
     current_data.pitch = data.pitchAngle;
@@ -45,5 +47,12 @@ void IMUModbusRTU::imu_update_data(const ModbusData& data) {
 
 ImuData IMUModbusRTU::getData() {
     std::lock_guard<std::mutex> lock(data_mutex);
-    return current_data;
+    ImuData data = current_data;
+    // 断连判定：超过超时时间未收到新的下位机数据则为断连；
+    // 判定放在 getData（DataContainer 以 imu_freq 周期调用）中动态计算，
+    // 避免依赖定时器线程，重连后下一帧即自动恢复
+    auto silent_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - last_update_).count();
+    data.disconnect = silent_ms > DISCONNECT_TIMEOUT_MS;
+    return data;
 }

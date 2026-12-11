@@ -1,3 +1,13 @@
+/**
+ * @file    controller.cpp
+ * @brief   截流板控制软件核心控制器实现
+ *
+ * 负责：加载运行配置；接收 WebSocket / TCP / Modbus RTU 三路控制指令；
+ * 手动模式下按航速安全阈值限幅后直接下发位置指令，自动模式下将
+ * 惯导/电机数据送入算法线程（PID），算法结果校验后转换为电机角度下发；
+ * 聚合监控系统状态回调并完成安全处理（停机/回零）；
+ * 对外输出 Modbus 寄存器、JSON、TCP 数据，并记录 CSV 运行数据。
+ */
 #include "controller.h"
 #include <iostream>
 #include <log.h>
@@ -44,6 +54,11 @@ Controller::Controller(EventBus& bus) : event_bus_(bus), thread_pool_(1),
     initCSVFile();
 }
 
+/**
+ * @brief 控制器启动：加载 config/config.json，初始化数据中心、算法线程、
+ *        电机控制与监控系统，并注册状态回调
+ * @note 配置文件缺失或打开失败时直接返回，不做后续初始化
+ */
 void Controller::start() {
     // 读取配置
     namespace fs = std::filesystem;
@@ -62,6 +77,7 @@ void Controller::start() {
         return;
     }
     nlohmann::json config = nlohmann::json::parse(config_file);
+    // 解析电机配置：按 location 字段划分左/右电机列表并统计电机数量
     memset(&config_info_, 0, sizeof(Config_Info));
     for (const auto& [motor_id, motor_info] : config["motors"].items()) {
         config_info_.motor_num++;
@@ -83,6 +99,7 @@ void Controller::start() {
     config_info_.ext2deg.x_min = config["ext2deg"]["x_min"].get<float>();
     config_info_.ext2deg.x_max = config["ext2deg"]["x_max"].get<float>();
   
+    // 读取数据采集频率与监控回调频率配置（单位 Hz）
     int motor_freq = config["motor_freq"].get<int>();
 
     int imu_freq = config["imu_freq"].get<int>();
@@ -151,6 +168,11 @@ void Controller::start() {
     alg_worker_= std::thread(&AlgProcessor::process_data, alg_processor_.get());
 }
 
+/**
+ * @brief 按编译期通信方式（WebSocket/TCP）异步向客户端推送数据
+ * @param type 数据类型（当前仅 STATE_DATA）
+ * @param data 数据指针（DataPack 等结构体）
+ */
 void Controller::sendDataToClient(Data_Type type, void* data) {
 #ifdef WEBSOCKET_COMMUNICATION
     thread_pool_.enqueue([this](Data_Type type, void* data){
@@ -174,6 +196,10 @@ void Controller::sendDataToClient(Data_Type type, void* data) {
 #endif
 }
 
+/**
+ * @brief 处理 WebSocket/JSON 控制指令：STOP 停止、MANUAL 手动伸出、AUTO 自动模式
+ * @param j 指令 JSON（command.control_mode + 各模式参数）
+ */
 void Controller::handle_message(const json& j) {
     auto func = [this](const json& j) {
         try {
@@ -267,6 +293,11 @@ void Controller::handle_message(const json& j) {
     thread_pool_.enqueue(func, j);
 }
 
+/**
+ * @brief 处理 TCP 控制指令：ctrl_mode=1 自动、ctrl_mode=2 手动
+ *        （手动伸出量按当前航速安全阈值限幅）；shutdown 非 0 时执行关机
+ * @param ctl TCP 控制结构（模式 + 左右伸出量 + 关机标志）
+ */
 void Controller::handle_message(const Server_Ctrl& ctl) {
     if (ctl.shutdown) {
         system("sudo shut down -h now");
@@ -281,8 +312,14 @@ void Controller::handle_message(const Server_Ctrl& ctl) {
         auto_mode_ = 0;
 
         AINFO << "==========MANUAL mode " << ": plate_1=" << ctl.ext_left << ", plate_2=" << ctl.ext_right;
-        double theta_1 = yToTheta(ctl.ext_left*config_info_.max_ext);
-        double theta_2 = yToTheta(ctl.ext_right*config_info_.max_ext);
+        // 手动指令按当前航速对应的安全阈值限幅
+        float manual_limit = safe_ext_.getMaxExtensionRatio(monitor_pack_.imu_state.speed);
+        float manual_left = std::max(0.0f, std::min(ctl.ext_left, manual_limit));
+        float manual_right = std::max(0.0f, std::min(ctl.ext_right, manual_limit));
+        AINFO << "手动安全阈值: 航速=" << monitor_pack_.imu_state.speed << "kn, 比率=" << manual_limit
+              << ", 左=" << ctl.ext_left << "->" << manual_left << ", 右=" << ctl.ext_right << "->" << manual_right;
+        double theta_1 = yToTheta(manual_left*config_info_.max_ext);
+        double theta_2 = yToTheta(manual_right*config_info_.max_ext);
         AINFO <<"=========角度："<<theta_1<<"========"<<theta_2;
         // 控制 moter_ctrl执行对应命令
         ctrl_motor(theta_1, theta_2);
@@ -334,7 +371,14 @@ static void auto_ctrl(void* ptr) {
     }
 }
 
+/**
+ * @brief 处理 Modbus TCP 读写事件：按寄存器地址查表，将读写内容与内部
+ *        参数/状态（ctl_params_、monitor_pack_）相互映射
+ * @param event 寄存器事件（GET/POST + 地址 + 数量 + 数据帧）
+ */
 void Controller::handle_message(const ModbusDataEvent &event) {
+    // 寄存器映射表：寄存器地址 → 内部字段指针 + 可选写回调
+    // GET 时把字段值拷入应答帧；POST 时回写字段并触发回调（手动限幅/模式切换等）
     static ModbusParamItem modbus_param_table[] = {
         {"mode", &ctl_params_.mode, 0x1001, auto_ctrl},
         {"ctl_ext_left", &ctl_params_.ext_left, 0x1002, [](void* ptr){
@@ -344,8 +388,13 @@ void Controller::handle_message(const ModbusDataEvent &event) {
             }
             AINFO << "modbus ext " << std::fabs(ctl->ctl_params_.ext_left - ctl->last_ctl_params_.ext_left);
             ctl->last_ctl_params_.ext_left = ctl->ctl_params_.ext_left;
-            double degree = ctl->yToTheta(ctl->ctl_params_.ext_left * ctl->config_info_.max_ext);
-            AINFO << "modbus " << degree << " " << ctl->ctl_params_.ext_left;
+            // 手动指令按当前航速对应的安全阈值限幅
+            float ratio = ctl->safe_ext_.getMaxExtensionRatio(ctl->monitor_pack_.imu_state.speed);
+            float limited = std::max(0.0f, std::min(ctl->ctl_params_.ext_left, ratio));
+            double degree = ctl->yToTheta(limited * ctl->config_info_.max_ext);
+            AINFO << "手动安全阈值(左): 航速=" << ctl->monitor_pack_.imu_state.speed << "kn, 比率=" << ratio
+                  << ", 指令=" << ctl->ctl_params_.ext_left << "->" << limited;
+            AINFO << "modbus " << degree << " " << limited;
             ctl->ctrl_motor(degree, std::nullopt);
         }},
         {"ctl_ext_right", &ctl_params_.ext_right, 0x1004, [](void* ptr){
@@ -354,8 +403,13 @@ void Controller::handle_message(const ModbusDataEvent &event) {
                 return;
             }
             ctl->last_ctl_params_.ext_right = ctl->ctl_params_.ext_right;
-            double degree = ctl->yToTheta(ctl->ctl_params_.ext_right * ctl->config_info_.max_ext);
-            AINFO << "modbus " << degree << " " << ctl->ctl_params_.ext_right;
+            // 手动指令按当前航速对应的安全阈值限幅
+            float ratio = ctl->safe_ext_.getMaxExtensionRatio(ctl->monitor_pack_.imu_state.speed);
+            float limited = std::max(0.0f, std::min(ctl->ctl_params_.ext_right, ratio));
+            double degree = ctl->yToTheta(limited * ctl->config_info_.max_ext);
+            AINFO << "手动安全阈值(右): 航速=" << ctl->monitor_pack_.imu_state.speed << "kn, 比率=" << ratio
+                  << ", 指令=" << ctl->ctl_params_.ext_right << "->" << limited;
+            AINFO << "modbus " << degree << " " << limited;
             ctl->ctrl_motor(std::nullopt, degree);
         }},
         {"auto_mode", (void*)(uint8_t*)&ctl_params_.auto_mode, 0x1006, auto_ctrl},
@@ -447,6 +501,14 @@ void Controller::handle_message(const ModbusDataEvent &event) {
     }
 }
 
+/**
+ * @brief 处理 Modbus RTU 数据：
+ *        dataFlow=0x03 时填充 2001 状态区（航速/阈值/伸出量/电机与惯导、
+ *        下位机状态码/姿态）并发布到 RTU 总线；
+ *        dataFlow=0x10 时解析写寄存器得到控制指令（模式/伸出量/船舶数据），
+ *        与 JSON/TCP 路径一致：手动按安全阈值限幅、自动切换并订阅数据
+ * @note 自动模式对"模式/自动参数/伸出量均未变化"的重复写指令直接跳过
+ */
 void Controller::handle_message(const ModbusData &data) {
 #ifdef MODBUSRTU_COMMUNICATION
     if (data.dataFlow == 0x03) {  // 填充数据到data中
@@ -490,7 +552,7 @@ void Controller::handle_message(const ModbusData &data) {
             }
         }
         
-        tmp.imuStatus = 201; // 默认正常
+        tmp.imuStatus = monitor_pack_.imu_state.alarm_code; // 惯导状态码（监控层实时值，含断连 209）
         tmp.slaveStatus = monitor_pack_.pc_state.alarm_code;
         tmp.currentPitch = monitor_pack_.imu_state.pitch;
         tmp.currentRoll = monitor_pack_.imu_state.roll;
@@ -523,9 +585,15 @@ void Controller::handle_message(const ModbusData &data) {
             alg_processor_->clear();
             auto_mode_ = 0;
             
-            // 处理手动控制参数
-            double theta1 = yToTheta(data.manualLeftExtend * config_info_.max_ext);
-            double theta2 = yToTheta(data.manualRightExtend * config_info_.max_ext);
+            // 处理手动控制参数（按当前航速对应的安全阈值限幅）
+            float manual_limit = safe_ext_.getMaxExtensionRatio(data.speed);
+            float manual_left = std::max(0.0f, std::min(data.manualLeftExtend, manual_limit));
+            float manual_right = std::max(0.0f, std::min(data.manualRightExtend, manual_limit));
+            AINFO << "手动安全阈值: 航速=" << data.speed << "kn, 比率=" << manual_limit
+                  << ", 左=" << data.manualLeftExtend << "->" << manual_left
+                  << ", 右=" << data.manualRightExtend << "->" << manual_right;
+            double theta1 = yToTheta(manual_left * config_info_.max_ext);
+            double theta2 = yToTheta(manual_right * config_info_.max_ext);
             ctrl_motor(theta1, theta2);
         }
         
@@ -535,6 +603,15 @@ void Controller::handle_message(const ModbusData &data) {
 #endif
 }
 
+// ==================== 数据转换与上报 ====================
+
+/**
+ * @brief 将状态数据包转换为 WebSocket 上报 JSON
+ *        （navigation 导航、interceptor_status 截流板、devices 设备状态码、attitude 姿态）
+ * @param type 数据类型
+ * @param data 数据指针（DataPack）
+ * @param j    输出 JSON
+ */
 void Controller::convertStructToJson(Data_Type type, void* data, json &j) {
     std::lock_guard<std::mutex> l(data_mutex_);
     if (data == nullptr)
@@ -613,7 +690,7 @@ void Controller::convertStructToJson(Data_Type type, void* data, json &j) {
                     {"enable", true},
                     {"motor_num", config_info_.motor_num},
                     {"motor_alarm_code",m_a_c},
-                    {"imu_alarm_code",201},
+                    {"imu_alarm_code", pack.imu_state.alarm_code},
                     {"controller_alarm_code",pack.pc_state.alarm_code}
                 };
 
@@ -632,6 +709,11 @@ void Controller::convertStructToJson(Data_Type type, void* data, json &j) {
     }
 }
 
+/**
+ * @brief 将 "YYYYMMDDHHMMSS.mmm" 格式的 GPS 时间字符串转换为毫秒时间戳
+ * @param time_str 时间字符串
+ * @return Unix 毫秒时间戳；解析失败返回 0
+ */
 uint64_t parse_to_timestamp(const std::string& time_str) {
     // 解析字符串中的各个字段
     int year, month, day, hour, minute, second;
@@ -660,6 +742,11 @@ uint64_t parse_to_timestamp(const std::string& time_str) {
     return timestamp_ms;
 }
 
+/**
+ * @brief 将状态数据包转换为 TCP 上报结构（Server_Info）
+ * @param data 数据指针（DataPack）
+ * @param info 输出结构（航速/阈值/伸出量/各电机状态码/下位机状态/姿态）
+ */
 void Controller::convertStructToTcp(void* data, Server_Info &info) {
     DataPack pack = *(DataPack*)(data);
     info.speed = pack.imu_state.speed;
@@ -681,6 +768,12 @@ void Controller::convertStructToTcp(void* data, Server_Info &info) {
 // 纵倾/摇最优  模拟角度  根据伸出量  来变化 20250822
 
 // 最优值为-2°，对应伸缩量为30mm
+/**
+ * @brief 由截流板伸出量（mm）估算纵倾/横摇角度
+ *        （纵倾/摇最优测试用分段线性模拟，最优值 -2° 对应 30mm）
+ * @param x 伸出量（0~50mm）
+ * @return 模拟角度（°）；输入超范围返回 0
+ */
 double simulation_angle(double x) {
     if (x < 0 || x > 50) {
         return 0; // Return NaN if x is out of range
@@ -697,6 +790,13 @@ double simulation_angle(double x) {
 
 
 
+// ==================== 自动算法流程 ====================
+
+/**
+ * @brief 自动模式数据组装：惯导数据与电机数据均就绪时，填充算法输入
+ *        （航速/纵倾/横倾/左右当前伸出量/安全阈值）并提交算法线程
+ * @note 非自动模式（auto_mode_=0）直接返回；算法结果由回调 excuteAlgCmd 下发
+ */
 void Controller::tryProcess()
 {
     if (auto_mode_ == 0) {
@@ -775,6 +875,11 @@ void Controller::tryProcess()
     }  
 }
 
+/**
+ * @brief 执行算法输出：仅当算法模式与当前自动模式一致时，
+ *        将左右目标伸出量转换为电机角度并下发
+ * @param res 算法结果（模式 + 左右目标伸出量）
+ */
 void Controller::excuteAlgCmd(const AlgResult& res) {
     // 判断当前模式是否为自动模式及当前自动模式是否和res中自动模式相同，是的话控制 moter_ctrl执行对应命令，不是的话return
     if (res.mode != auto_mode_)
@@ -785,22 +890,35 @@ void Controller::excuteAlgCmd(const AlgResult& res) {
     ctrl_motor(theta1,theta2);
 }
 
+// ==================== 安全处理与电机执行 ====================
+
+/**
+ * @brief 电机故障安全处理：存在需停机故障时停止全部电机（stop_required）；
+ *        存在 118（初始位置未回零）时下发回零指令（home_required）；否则保持运行
+ * @note 判断依据为监控层实时汇总标志，不受多故障码轮询上报影响
+ */
 void Controller::tryHandleError() {
     // 电机故障
+    // 注意：alarm_code 为多故障轮询上报值（每个故障码持续3秒轮换），
+    // 停机/回零判断使用实时汇总标志 stop_required/home_required，
+    // 避免故障码轮换过程中电机出现启停振荡
     bool need_stop = false;
+    bool need_home = false;
     for (auto& item : monitor_pack_.motor_state) {
         // AWARN <<"错误码"<< item.first << " " << item.second.alarm_code ;
-        if (item.second.alarm_code != 101 && item.second.alarm_code != 106
-                && item.second.alarm_code != 118 && item.second.alarm_code != 110)  {
+        if (item.second.stop_required) {
             // 严重报警，停止电机
             need_stop = true;
-            break;
         }
-        else if (item.second.alarm_code == 118) {
-            // 控制电机回零
-            AERROR << "控制电机回零";
-            ctrl_motor(0, 0);
+        if (item.second.home_required) {
+            need_home = true;
         }
+    }
+
+    if (need_home) {
+        // 控制电机回零
+        AERROR << "控制电机回零";
+        ctrl_motor(0, 0);
     }
 
     if (need_stop) {
@@ -812,6 +930,11 @@ void Controller::tryHandleError() {
     }
 }
 
+/**
+ * @brief 按左/右分组将目标角度下发到对应电机（参数为空的侧不下发）
+ * @param left  左侧目标角度（°，空表示不下发）
+ * @param right 右侧目标角度（°，空表示不下发）
+ */
 void Controller::ctrl_motor(std::optional<float> left, std::optional<float> right) {
     if (left.has_value()) {
         for(auto& id : config_info_.left_motor) {
@@ -830,6 +953,11 @@ void Controller::ctrl_motor(std::optional<float> left, std::optional<float> righ
 // 正函数：由角度θ计算位移y
 // 参数theta_deg: 曲柄转角（角度制）
 // 返回：截流板伸出量
+/**
+ * @brief 正解：曲柄转角（°）→ 截流板伸出量 y = a + b·sin(θ - x_min)
+ * @param theta_deg 曲柄转角（°）
+ * @return 截流板伸出量
+ */
 double Controller::thetaToY(double theta_deg){
      // 角度转弧度
     double theta_rad = theta_deg * DEG_TO_RAD;
@@ -844,6 +972,11 @@ double Controller::thetaToY(double theta_deg){
 // 反函数：由位移y反推角度θ
 // 参数y: 截流板伸出量
 // 返回：曲柄转角（角度制）
+/**
+ * @brief 反解：截流板伸出量 → 曲柄转角（°），结果限幅到 [0, x_max-x_min]
+ * @param y 截流板伸出量
+ * @return 曲柄转角（°）
+ */
 double Controller::yToTheta(double y) {
     // 反函数公式：θ = arcsin((y - 15√3)/30) + 60°
     double ratio = (y - config_info_.ext2deg.a) / config_info_.ext2deg.b;
@@ -859,6 +992,11 @@ double Controller::yToTheta(double y) {
 }
 
 // 初始化CSV文件
+// ==================== 数据记录（CSV） ====================
+
+/**
+ * @brief 初始化运行数据 CSV：创建 data 目录，按时间戳命名并写入表头
+ */
 void Controller::initCSVFile() {
     namespace fs = std::filesystem;
 
@@ -892,6 +1030,10 @@ void Controller::initCSVFile() {
 }
 
 // 写入CSV数据
+/**
+ * @brief 将当前航速/姿态/截流板伸出量/主机转速挡位追加写入 CSV；
+ *        文件超过 10MB 时自动关闭并重新创建
+ */
 void Controller::writeCSVData() {
     static size_t file_size = 0;
     std::lock_guard<std::mutex> l(csv_mutex_);
@@ -972,7 +1114,9 @@ void Controller::writeCSVData() {
     }
 }
 
-// 关闭CSV文件
+/**
+ * @brief 关闭当前 CSV 文件
+ */
 void Controller::closeCSVFile() {
     std::lock_guard<std::mutex> l(csv_mutex_);
 

@@ -6,7 +6,7 @@
 #include <cstdlib>
 #include "controller.h"
 
-#define SOFTWARE_VERSION "V2.0.0"
+#define SOFTWARE_VERSION "V2.01.00"
 /**
  * @brief 程序主入口
  * 

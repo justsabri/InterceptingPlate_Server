@@ -196,9 +196,9 @@ private:
                         case TYPE_INT16:
                             {
                                 int16_t value = data[dataIndex];
-                                if (value >= reg.minValue && value <= reg.maxValue) {
+                                // if (value >= reg.minValue && value <= reg.maxValue) {
                                     *(int16_t *)reg.dataPtr = value;
-                                }
+                                // }
                             }
                             break;
                         case TYPE_FLOAT:
@@ -207,9 +207,9 @@ private:
                                 uint32_t raw_value = (data[dataIndex] << 16) | data[dataIndex + 1];
                                 float value;
                                 memcpy(&value, &raw_value, sizeof(float));
-                                if (value >= reg.minValue && value <= reg.maxValue) {
+                                // if (value >= reg.minValue && value <= reg.maxValue) {
                                     *(float *)reg.dataPtr = value;
-                                }
+                                // }
                             }
                             break;
                         case TYPE_DOUBLE:
@@ -221,9 +221,9 @@ private:
                                                     data[dataIndex + 3];
                                 double value;
                                 memcpy(&value, &raw_value, sizeof(double));
-                                if (value >= reg.minValue && value <= reg.maxValue) {
+                                // if (value >= reg.minValue && value <= reg.maxValue) {
                                     *(double *)reg.dataPtr = value;
-                                }
+                                // }
                             }
                             break;
                     }

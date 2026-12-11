@@ -62,6 +62,140 @@ template class ThreadSafeQueue<MotorData>;
 template class ThreadSafeQueue<ImuData>;
 template class ThreadSafeQueue<LinuxPcData>;
 
+// ==================== 日志辅助函数 ====================
+/**
+ * @brief 将故障码集合格式化为字符串，如 "102,103"，无故障时为"无"
+ */
+static std::string AlarmCodesToString(const std::vector<uint16_t> &codes)
+{
+    if (codes.empty())
+    {
+        return "无";
+    }
+    std::string str;
+    for (uint16_t code : codes)
+    {
+        if (!str.empty())
+        {
+            str += ",";
+        }
+        str += std::to_string(code);
+    }
+    return str;
+}
+
+/**
+ * @brief 将电机错误状态位打包为可读字符串，无错误位时为"无"
+ */
+static std::string MotorErrorBitsToString(const MotorErrorStatus &status)
+{
+    std::string str;
+    auto add_bit = [&str](bool value, const char *name)
+    {
+        if (value)
+        {
+            if (!str.empty())
+            {
+                str += ",";
+            }
+            str += name;
+        }
+    };
+    add_bit(status.bit0_softwareError, "bit0软件错误");
+    add_bit(status.bit1_overVoltage, "bit1过压");
+    add_bit(status.bit2_underVoltage, "bit2欠压");
+    add_bit(status.bit4_startupError, "bit4启动错误");
+    add_bit(status.bit5_speedFeedbackError, "bit5速度反馈错误");
+    add_bit(status.bit6_overCurrent, "bit6过流");
+    add_bit(status.bit7_softwareErrorOther, "bit7其他软件错误");
+    add_bit(status.bit16_encoderCommError, "bit16编码器通讯错误");
+    add_bit(status.bit17_motorOverTemp, "bit17电机过温");
+    add_bit(status.bit18_boardOverTemp, "bit18板卡过温");
+    add_bit(status.bit19_driverChipError, "bit19驱动芯片错误");
+    return str.empty() ? "无" : str;
+}
+
+/**
+ * @brief 实时打印电机的全部数据（含错误位与故障码集合）
+ */
+static void LogMotorRealtimeData(int motor_index, const MotorData &data,
+                                 const std::vector<uint16_t> &alarm_codes)
+{
+    AINFO << "电机" << motor_index << "实时数据: "
+          << "模式=" << data.mode
+          << ", 电压=" << data.voltage << "V"
+          << ", 电流=" << data.current << "mA"
+          << ", 位置=" << data.position << "°"
+          << ", 位置偏移=" << data.position_offset
+          << ", 编码器电池电压=" << data.encoder_battery_voltage
+          << ", 温度=" << data.temperature << "℃"
+          << ", 最大正向速度=" << data.max_forward_speed
+          << ", 最小负向速度=" << data.min_reverse_speed
+          << ", 最大正向位置=" << data.max_forward_position
+          << ", 最小负向位置=" << data.min_reverse_position
+          << ", 断连=" << data.disconnect
+          << ", 错误位=[" << MotorErrorBitsToString(data.status) << "]"
+          << ", 故障码=[" << AlarmCodesToString(alarm_codes) << "]";
+}
+
+// ==================== 故障码轮询上报器实现 ====================
+void AlarmRotation::SetCodes(const std::vector<uint16_t>& codes)
+{
+    if (codes == codes_)
+    {
+        return; // 故障集合未变化，保持当前轮询相位
+    }
+
+    uint16_t current = codes_.empty() ? 0 : codes_[index_];
+    codes_ = codes;
+
+    if (codes_.empty())
+    {
+        // 故障全部消失，停止上报
+        index_ = 0;
+        started_ = false;
+        return;
+    }
+
+    // 当前正在上报的故障码仍然存在时保持相位连续，避免切换抖动；
+    // 否则从新集合的第一个故障码开始重新计时
+    auto it = std::find(codes_.begin(), codes_.end(), current);
+    if (it != codes_.end())
+    {
+        index_ = static_cast<size_t>(it - codes_.begin());
+    }
+    else
+    {
+        index_ = 0;
+        started_ = false;
+    }
+}
+
+uint16_t AlarmRotation::Current(uint16_t normal_code)
+{
+    if (codes_.empty())
+    {
+        index_ = 0;
+        started_ = false;
+        return normal_code;
+    }
+
+    auto now = std::chrono::steady_clock::now();
+    if (!started_)
+    {
+        started_ = true;
+        index_ = 0;
+        next_switch_ = now + std::chrono::seconds(kDwellSeconds);
+    }
+    else if (now >= next_switch_)
+    {
+        // 每个错误码持续上报 kDwellSeconds 秒后切换到下一个，循环往复
+        index_ = (index_ + 1) % codes_.size();
+        next_switch_ = now + std::chrono::seconds(kDwellSeconds);
+    }
+    return codes_[index_];
+}
+
 // ==================== 电机监控线程实现 ====================
 MotorMonitorThread::MotorMonitorThread()
 {
@@ -137,10 +271,47 @@ void MotorMonitorThread::Stop()
 
 std::map<int, MotorStateData> MotorMonitorThread::GetMotorStatus()
 {
-    // AINFO << "MOTOR DISCONNECT before ";
     std::lock_guard<std::mutex> lock(status_mutex_);
-    // AINFO << "MOTOR DISCONNECT " << motor_state_[3].alarm_code << " " << motor_state_[4].alarm_code;
-    return motor_state_;
+    std::map<int, MotorStateData> status = motor_state_;
+    // 存在多个故障码时轮询上报：每个故障码持续3秒，循环往复
+    for (auto &[motor_index, state] : status)
+    {
+        auto it = motor_alarm_rotation_.find(motor_index);
+        state.alarm_code = (it != motor_alarm_rotation_.end())
+                               ? it->second.Current(101)
+                               : 101;
+    }
+    return status;
+}
+
+void MotorMonitorThread::publishMotorStatus(int motor_index, const std::vector<uint16_t>& alarm_codes,
+                                            bool update_plate, double plate)
+{
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    auto &state = motor_state_[motor_index];
+    if (update_plate)
+    {
+        state.plate = plate;
+    }
+    motor_alarm_rotation_[motor_index].SetCodes(alarm_codes);
+
+    // 汇总控制用标志：只要当前存在相应故障就置位，不受轮询上报影响，
+    // 避免报警码轮换过程中电机控制出现启停振荡
+    bool stop_required = false;
+    bool home_required = false;
+    for (uint16_t code : alarm_codes)
+    {
+        if (code == 118)
+        {
+            home_required = true;
+        }
+        else if (code != 101 && code != 106 && code != 110)
+        {
+            stop_required = true;
+        }
+    }
+    state.stop_required = stop_required;
+    state.home_required = home_required;
 }
 
 void MotorMonitorThread::MonitoringLoop()
@@ -173,14 +344,17 @@ void MotorMonitorThread::MonitoringLoop()
             int motor_index = motor_position_offset_.motor[i];
             AINFO << "motor index " << motor_index;
             MotorData data = motors[motor_index];
-            motor_state_[motor_index].alarm_code = 101;
-            // 电机断连检测
+            std::vector<uint16_t> alarm_codes; // 本轮识别到的全部故障码，允许多个同时存在
+
+            // 电机断连检测：断连后数据无效，不具备继续识别其他故障的条件
             if (data.disconnect)
             {
-                motor_state_[motor_index].alarm_code = 110;
+                alarm_codes.push_back(110);
+                LogMotorRealtimeData(motor_index, data, alarm_codes);
+                publishMotorStatus(motor_index, alarm_codes, false, 0.0);
                 continue;
             }
-            // === 异常检测处理 ===
+            // === 异常检测处理（逐项独立识别，不因已识别到故障而跳过后续项） ===
             // 温度异常检测
             if (data.temperature > 80.0)
             {
@@ -188,8 +362,7 @@ void MotorMonitorThread::MonitoringLoop()
                 { // 连续5次检测到异常
                     AWARN << "电机" << motor_index << "温度异常: "
                           << data.temperature << "℃" << std::endl;
-                    std::lock_guard<std::mutex> lock(status_mutex_);
-                    motor_state_[motor_index].alarm_code = 102;
+                    alarm_codes.push_back(102);
                 }
                 else
                 {
@@ -203,8 +376,7 @@ void MotorMonitorThread::MonitoringLoop()
                 if (++error_counters[motor_index][103] >= 1)
                 {
                     AWARN << "电机" << motor_index << "状态异常" << std::endl;
-                    std::lock_guard<std::mutex> lock(status_mutex_);
-                    motor_state_[motor_index].alarm_code = 103;
+                    alarm_codes.push_back(103);
                 }
             }
             else
@@ -219,8 +391,7 @@ void MotorMonitorThread::MonitoringLoop()
                 {
                     AWARN << "电机" << motor_index << "电压异常: "
                           << data.voltage << "V" << std::endl;
-                    std::lock_guard<std::mutex> lock(status_mutex_);
-                    motor_state_[motor_index].alarm_code = 104;
+                    alarm_codes.push_back(104);
                 }
             }
             else
@@ -235,25 +406,22 @@ void MotorMonitorThread::MonitoringLoop()
                 {
                     AWARN << "电机" << motor_index << "电流过大: "
                           << data.current << "mA" << std::endl;
-                    std::lock_guard<std::mutex> lock(status_mutex_);
-                    motor_state_[motor_index].alarm_code = 105;
+                    alarm_codes.push_back(105);
                 }
             }
             else
             {
                 error_counters[motor_index][105] = 0;
             }
-            AERROR << "电机" << motor_index << "编码器电池电压" << data.encoder_battery_voltage;
             // 电池电压异常检测
-            // 获取的电压*0.01为实际电压
+            // 获取的电压*0.01为实际电压（编码器电池电压已在实时数据日志中打印）
             if (data.encoder_battery_voltage >= 290 && data.encoder_battery_voltage <= 320)
             {
                 if (++error_counters[motor_index][106] >= 1)
                 {
                     AWARN << "电机" << motor_index << "电池电压异常: "
                           << data.encoder_battery_voltage << "V" << std::endl;
-                    std::lock_guard<std::mutex> lock(status_mutex_);
-                    motor_state_[motor_index].alarm_code = 106;
+                    alarm_codes.push_back(106);
                 }
             }
             else if (data.encoder_battery_voltage < 290)
@@ -262,8 +430,7 @@ void MotorMonitorThread::MonitoringLoop()
                 {
                     AWARN << "电机" << motor_index << "电池电压异常: "
                           << data.encoder_battery_voltage << "V" << std::endl;
-                    std::lock_guard<std::mutex> lock(status_mutex_);
-                    motor_state_[motor_index].alarm_code = 107;
+                    alarm_codes.push_back(107);
                 }
             }
             else
@@ -285,8 +452,6 @@ void MotorMonitorThread::MonitoringLoop()
             // }else{
             //      error_counters[motor_index][108] = 0;
             // }
-            motor_state_[motor_index].plate = data.position;
-
             auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
                                std::chrono::steady_clock::now() - start_time)
                                .count();
@@ -302,15 +467,13 @@ void MotorMonitorThread::MonitoringLoop()
                     {
                         AWARN << "电机" << motor_index << "初始位置未回零: "
                               << data.position << "度" << "偏移位置：" << data.position_offset << std::endl;
-                        std::lock_guard<std::mutex> lock(status_mutex_);
                         // 使用118来让controller控制电机回0
-                        motor_state_[motor_index].alarm_code = 118;
+                        alarm_codes.push_back(118);
                         error_elapsed = elapsed;
                     }
                     if (elapsed > error_elapsed + 3)
                     {
-                        std::lock_guard<std::mutex> lock(status_mutex_);
-                        motor_state_[motor_index].alarm_code = 108;
+                        alarm_codes.push_back(108);
                     }
                 }
                 else
@@ -323,7 +486,7 @@ void MotorMonitorThread::MonitoringLoop()
                 // 开机10s后位置监控
                 if (error_counters[motor_index][108] > 0)
                 {
-                    motor_state_[motor_index].alarm_code = 108;
+                    alarm_codes.push_back(108);
                 }
                 else if (data.position < -2 || data.position > motor_position_offset_.max_deg + 4)
                 {
@@ -331,11 +494,7 @@ void MotorMonitorThread::MonitoringLoop()
                     {
                         AWARN << "电机" << motor_index << "位置超限: "
                               << data.position << "度" << "偏移位置：" << data.position_offset << std::endl;
-                        std::lock_guard<std::mutex> lock(status_mutex_);
-                        if (motor_state_[motor_index].alarm_code != 108)
-                        {
-                            motor_state_[motor_index].alarm_code = 109;
-                        }
+                        alarm_codes.push_back(109);
                     }
                 }
                 else
@@ -343,6 +502,12 @@ void MotorMonitorThread::MonitoringLoop()
                     error_counters[motor_index][109] = 0;
                 }
             }
+
+            // 实时打印电机全部数据（含本轮识别到的全部故障码）
+            LogMotorRealtimeData(motor_index, data, alarm_codes);
+
+            // 更新电机状态：截流板位置、故障码轮询集合及控制汇总标志
+            publishMotorStatus(motor_index, alarm_codes, true, data.position);
         }
     }
 }
@@ -391,7 +556,16 @@ void ImuMonitorThread::Stop()
 ImuStateData ImuMonitorThread::GetImuStatus()
 {
     std::lock_guard<std::mutex> lock(status_mutex_);
-    return imu_state_;
+    ImuStateData state = imu_state_;
+    // 存在多个故障码时轮询上报：每个故障码持续3秒，循环往复
+    state.alarm_code = imu_alarm_rotation_.Current(201);
+    return state;
+}
+
+void ImuMonitorThread::publishImuAlarms(const std::vector<uint16_t>& alarm_codes)
+{
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    imu_alarm_rotation_.SetCodes(alarm_codes);
 }
 
 void ImuMonitorThread::MonitoringLoop()
@@ -555,15 +729,17 @@ void ImuMonitorThread::MonitoringLoop()
                 continue;
             }
             AINFO << "从队列Pop出的数据 - 时间戳: " << data.timestamp << ", 航速: " << data.speed;
-            imu_state_.alarm_code = 201;
+            std::vector<uint16_t> alarm_codes; // 本轮识别到的全部故障码，允许多个同时存在
 
-            // 断连检测
-            // AINFO << "imu monitor: " << data.disconnect;
-            // if (data.disconnect)
-            // {
-            //     imu_state_.alarm_code = 209;
-            //     continue;
-            // }
+            // 断连检测：超过 IMUModbusRTU::DISCONNECT_TIMEOUT_MS 未收到新数据即断连；
+            // 断连后数据无效，不具备继续识别其他故障的条件
+            if (data.disconnect)
+            {
+                alarm_codes.push_back(209);
+                publishImuAlarms(alarm_codes);
+                AINFO << "惯导当前故障码: [" << AlarmCodesToString(alarm_codes) << "]";
+                continue;
+            }
             // === 异常检测处理 ===
             // if (data.temperature > 68)
             // {
@@ -593,8 +769,7 @@ void ImuMonitorThread::MonitoringLoop()
             if (data.speed < 0 || data.speed > 80.0)
             {
                 AWARN << "航速异常: 航速 " << data.speed << " 节" << std::endl;
-                std::lock_guard<std::mutex> lock(status_mutex_);
-                imu_state_.alarm_code = 204;
+                alarm_codes.push_back(204);
             }
             //=================================================================================
             //=================================================================================
@@ -602,14 +777,12 @@ void ImuMonitorThread::MonitoringLoop()
             if (data.pitch < -30 || data.pitch > 30.0)
             {
                 AWARN << "惯导姿态角异常:纵摇=" << data.pitch << "°" << std::endl;
-                std::lock_guard<std::mutex> lock(status_mutex_);
-                imu_state_.alarm_code = 202;
+                alarm_codes.push_back(202);
             }
             if (data.roll < -40 || data.roll > 40.0)
             {
                 AWARN << "惯导姿态角异常:横摇=" << data.roll << "°" << std::endl;
-                std::lock_guard<std::mutex> lock(status_mutex_);
-                imu_state_.alarm_code = 203;
+                alarm_codes.push_back(203);
             }
 
             //--------------------------------------------------------
@@ -622,8 +795,7 @@ void ImuMonitorThread::MonitoringLoop()
             if (data.rudder < -30 || data.rudder > 30.0)
             {
                 AWARN << "惯导舵角异常:舵角=" << data.rudder << "°" << std::endl;
-                std::lock_guard<std::mutex> lock(status_mutex_);
-                imu_state_.alarm_code = 205;
+                alarm_codes.push_back(205);
             }
             imu_state_.current_rudder = data.rudder;
             //================================================================================
@@ -633,7 +805,7 @@ void ImuMonitorThread::MonitoringLoop()
             if (data.timestamp < 1577836800 || data.timestamp > current_time + 3600)
             {
                 AERROR << "时间戳异常，可能无效: " << data.timestamp;
-                imu_state_.alarm_code = 206;
+                alarm_codes.push_back(206);
             }
 
             // 转换为可读格式
@@ -649,8 +821,7 @@ void ImuMonitorThread::MonitoringLoop()
             if (data.rpm < 0 || data.rpm > 5000.0)
             {
                 AWARN << "主机转速异常:主机转速=" << data.rpm << "rpm" << std::endl;
-                std::lock_guard<std::mutex> lock(status_mutex_);
-                imu_state_.alarm_code = 207;
+                alarm_codes.push_back(207);
             }
             imu_state_.rpm = data.rpm;
             //================================================================================
@@ -679,6 +850,11 @@ void ImuMonitorThread::MonitoringLoop()
             imu_state_.left_rpm = data.left_rpm;
             imu_state_.right_gear = data.right_gear;
             imu_state_.right_rpm = data.right_rpm;
+
+            // 更新当前活动故障码集合（多故障码轮询上报）
+            publishImuAlarms(alarm_codes);
+            // 记录本轮识别到的全部故障码
+            AINFO << "惯导当前故障码: [" << AlarmCodesToString(alarm_codes) << "]";
 
             // 定位状态检测
             // AINFO << "data.GNSS_staus " << data.GNSS_staus;
@@ -778,9 +954,17 @@ void LinuxPcMonitorThread::Stop()
 
 PCStateData LinuxPcMonitorThread::GetPCStatus()
 {
-
     std::lock_guard<std::mutex> lock(status_mutex_);
-    return pc_state_;
+    PCStateData state = pc_state_;
+    // 存在多个故障码时轮询上报：每个故障码持续3秒，循环往复
+    state.alarm_code = pc_alarm_rotation_.Current(301);
+    return state;
+}
+
+void LinuxPcMonitorThread::publishPcAlarms(const std::vector<uint16_t>& alarm_codes)
+{
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    pc_alarm_rotation_.SetCodes(alarm_codes);
 }
 
 void LinuxPcMonitorThread::MonitoringLoop()
@@ -801,7 +985,7 @@ void LinuxPcMonitorThread::MonitoringLoop()
         if (start_elapsed <= 30) {
             continue;
         }
-        pc_state_.alarm_code = 301;
+        std::vector<uint16_t> alarm_codes; // 本轮识别到的全部故障码，允许多个同时存在
 
         // === 主监控项（每100秒更新）===
         // 温度异常检测
@@ -809,14 +993,14 @@ void LinuxPcMonitorThread::MonitoringLoop()
         if (data.temperature > 100)
         {
             AWARN << "PC温度异常: " << data.temperature << "℃" << std::endl;
-            pc_state_.alarm_code = 302;
+            alarm_codes.push_back(302);
         }
 
         // === CPU监控（每10秒更新）===
         if (data.cpu_usage > 70)
         {
             AWARN << "CPU使用率过高: " << data.cpu_usage << "%" << std::endl;
-            pc_state_.alarm_code = 303;
+            alarm_codes.push_back(303);
         }
 
         // 电压异常检测
@@ -829,8 +1013,13 @@ void LinuxPcMonitorThread::MonitoringLoop()
         if (data.storage_usage > 70.0)
         {
             AWARN << "存储空间不足: " << data.storage_usage << "%" << std::endl;
-            pc_state_.alarm_code = 304;
+            alarm_codes.push_back(304);
         }
+
+        // 更新当前活动故障码集合（多故障码轮询上报）
+        publishPcAlarms(alarm_codes);
+        // 记录本轮识别到的全部故障码
+        AINFO << "下位机当前故障码: [" << AlarmCodesToString(alarm_codes) << "]";
     }
 }
 

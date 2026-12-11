@@ -95,21 +95,20 @@ private:
             // }
             // return ratio;
 
-            if (speed > 50.0f)
+            // 安全伸出阈值随航速变化（与测评大纲口径一致）：
+            //   ≤40kn：1.0；40~45kn：线性由 1.0 降到 0；≥45kn：0
+            // 依据：大纲表-2“45kn 时两侧输出 0.0mm”；手动测试“阈值由 0.90 恢复至 1.00”
+            if (speed >= 45.0f)
             {
                 return 0.0f;
             }
-            // else if (speed < 6.0f)
-            // {                                 // [4, 6)
-            //     return (speed - 4.0f) / 2.0f; // 0 → 1.0
-            // }
             else if (speed <= 40.0f)
             { // [0, 40]
                 return 1.0f;
             }
             else
-            {                                   // (40, 50]
-                return (50.0f - speed) / 10.0f; // 1.0 → 0
+            {                                   // (40, 45)
+                return (45.0f - speed) / 5.0f;  // 1.0 → 0
             }
         }
     };

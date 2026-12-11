@@ -1,20 +1,34 @@
+/**
+ * @file    pc.cpp
+ * @brief   Linux 工控板运行状态采集（CPU 使用率/温度/电压、内存与磁盘占用）
+ */
+
 #include "pc.h"
 #include <fstream>
 #include <sstream>
 #include <sys/statvfs.h>
 #include <filesystem>
 #include "log.h"
+/**
+ * @brief 构造函数：初始化 CPU 采样缓存
+ */
 LinuxPc::LinuxPc() {
     // 初始化CPU数据
     lastCPUData = {0, 0, 0, 0};
 }
 
+/**
+ * @brief 读取文本文件全部内容，失败返回空字符串
+ */
 std::string LinuxPc::readFile(const std::string& path) {
     std::ifstream file(path);
-    return file ? std::string(std::istreambuf_iterator<char>(file), 
+    return file ? std::string(std::istreambuf_iterator<char>(file),
                              std::istreambuf_iterator<char>()) : "";
 }
 
+/**
+ * @brief 获取 CPU 温度（℃），raw 为毫摄氏度；失败返回 -273.15
+ */
 float LinuxPc::getCPUTemperature() {
     // 尝试不同温度传感器路径
     const std::vector<std::string> paths = {
@@ -26,7 +40,8 @@ float LinuxPc::getCPUTemperature() {
         std::string content = readFile(path);
         if (!content.empty()) {
             try {
-                return std::stof(content) / 1000.0f; // 转换为摄氏度
+                // 转换为摄氏度
+                return std::stof(content) / 1000.0f;
             } catch (...) {
                 continue;
             }
@@ -35,6 +50,9 @@ float LinuxPc::getCPUTemperature() {
     return -273.15f; // 绝对零度表示错误
 }
 
+/**
+ * @brief 获取板卡供电电压（V），按 raw/1024×1.8V×21 换算；失败返回 -1.0
+ */
 double LinuxPc::getCPUVotage() {
     // 电压通常从/sys文件系统获取
     const std::string path = "/sys/bus/iio/devices/iio:device0/in_voltage4_raw";
@@ -53,6 +71,9 @@ double LinuxPc::getCPUVotage() {
     return -1.0; // 错误值
 }
 
+/**
+ * @brief 获取内存占用率（%），基于 /proc/meminfo 的 MemAvailable/MemTotal
+ */
 float LinuxPc::getMemoryUsage() {
     std::ifstream file("/proc/meminfo");
     if (!file) return -1.0f;
@@ -76,6 +97,9 @@ float LinuxPc::getMemoryUsage() {
     return 100.0f * (1.0f - static_cast<float>(available) / total);
 }
 
+/**
+ * @brief 获取指定路径所在磁盘的占用率（%），基于 statvfs；失败返回 -1.0
+ */
 float LinuxPc::getDiskUsage(const std::string& path) {
     struct statvfs stats;
     if (statvfs(path.c_str(), &stats) != 0) return -1.0f;
@@ -86,6 +110,9 @@ float LinuxPc::getDiskUsage(const std::string& path) {
     return total > 0 ? 100.0f * (1.0f - free / total) : -1.0f;
 }
 
+/**
+ * @brief 获取 CPU 总使用率（%），基于 /proc/stat 两次采样的 non-idle 占比
+ */
 float LinuxPc::getCPUUsage() {
     std::ifstream file("/proc/stat");
     if (!file) return -1.0f;

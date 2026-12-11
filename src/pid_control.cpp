@@ -966,19 +966,19 @@ static bool left_is_emergency_brake(float current_RPM, float current_speed)
 
         double elapsed = std::chrono::duration_cast<std::chrono::duration<double>>(now - left_t0).count();
 
-        // 退出条件 A：航速低于5节
-        if (current_speed < 5.0f)
+        // 退出条件 A：航速小于等于10节（与测评大纲口径一致）
+        if (current_speed <= 10.0f)
         {
-            AINFO << "左主机急停退出：航速低于5节";
+            AINFO << "左主机急停退出：航速小于等于10节";
             left_in_emergency = false;
             left_min_rpm_since_trigger = std::numeric_limits<float>::infinity();
             return false;
         }
 
-        // 退出条件 B：经过20秒
-        if (elapsed >= 20.0)
+        // 退出条件 B：经过12秒（与2026-05-22模拟器设计修订口径一致）
+        if (elapsed >= 12.0)
         {
-            AINFO << "左急停退出：已超过20秒";
+            AINFO << "左急停退出：已超过12秒";
             left_in_emergency = false;
             left_min_rpm_since_trigger = std::numeric_limits<float>::infinity();
             return false;
@@ -1099,19 +1099,19 @@ static bool right_is_emergency_brake(float current_RPM, float current_speed)
 
         double elapsed = std::chrono::duration_cast<std::chrono::duration<double>>(now - right_t0).count();
 
-        // 退出条件 A：航速低于5节
-        if (current_speed < 5.0f)
+        // 退出条件 A：航速小于等于10节（与测评大纲口径一致）
+        if (current_speed <= 10.0f)
         {
-            AINFO << "右主机急停退出：航速低于5节";
+            AINFO << "右主机急停退出：航速小于等于10节";
             right_in_emergency = false;
             right_min_rpm_since_trigger = std::numeric_limits<float>::infinity();
             return false;
         }
 
-        // 退出条件 B：经过20秒
-        if (elapsed >= 20.0)
+        // 退出条件 B：经过12秒（与2026-05-22模拟器设计修订口径一致）
+        if (elapsed >= 12.0)
         {
-            AINFO << "右急停退出：已超过20秒";
+            AINFO << "右急停退出：已超过12秒";
             right_in_emergency = false;
             right_min_rpm_since_trigger = std::numeric_limits<float>::infinity();
             return false;

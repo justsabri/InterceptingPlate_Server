@@ -80,6 +80,40 @@ extern ThreadSafeQueue<std::map<int, MotorData>> motor_data_queue;
 extern ThreadSafeQueue<ImuData> imu_data_queue;
 extern ThreadSafeQueue<LinuxPcData> pc_data_queue;
 
+// ==================== 故障码轮询上报器 ====================
+/**
+ * @brief 故障码轮询上报器
+ *
+ * 保存当前所有活动故障码。存在多个故障码时，对外上报时按顺序轮询，
+ * 每个故障码持续上报 kDwellSeconds 秒，全部报完后循环往复；
+ * 故障码消失后立即从轮询集合中移除，不再上报。
+ *
+ * @note 本类非线程安全，须由所属监控线程的状态锁保护。
+ */
+class AlarmRotation {
+public:
+	static constexpr int kDwellSeconds = 3; ///< 每个错误码持续上报的时间（秒）
+
+	/**
+	 * @brief 更新活动故障码集合（每轮识别完成后调用）
+	 * @param codes 本轮识别到的全部故障码（无故障时为空）
+	 */
+	void SetCodes(const std::vector<uint16_t>& codes);
+
+	/**
+	 * @brief 获取当前应上报的状态码
+	 * @param normal_code 无故障时上报的正常码
+	 * @return 当前轮询到的故障码，无故障时返回 normal_code
+	 */
+	uint16_t Current(uint16_t normal_code);
+
+private:
+	std::vector<uint16_t> codes_;                        ///< 当前活动故障码集合（按检测顺序）
+	size_t index_ = 0;                                   ///< 当前轮询位置
+	bool started_ = false;                               ///< 是否已开始轮询计时
+	std::chrono::steady_clock::time_point next_switch_;  ///< 下一次切换故障码的时刻
+};
+
 // ==================== 监控线程基类 ====================
 /**
  * @brief 监控线程基类
@@ -128,8 +162,18 @@ private:
 	 * 处理电机数据并执行异常检测
 	 */
 	void MonitoringLoop();
+	/**
+	 * @brief 更新单个电机的状态（截流板位置、故障码集合及控制汇总标志）
+	 * @param motor_index 电机ID
+	 * @param alarm_codes 本轮识别到的全部故障码
+	 * @param update_plate 是否更新截流板位置（断连时数据无效，不更新）
+	 * @param plate 截流板当前角度
+	 */
+	void publishMotorStatus(int motor_index, const std::vector<uint16_t>& alarm_codes,
+	                        bool update_plate, double plate);
 	std::mutex status_mutex_;
 	std::map<int, MotorStateData> motor_state_; // 存储4个电机的状态
+	std::map<int, AlarmRotation> motor_alarm_rotation_; // 各电机的故障码轮询上报器
 
     typedef struct {
         int motor_num;
@@ -166,7 +210,13 @@ private:
 	 * 处理惯导数据并执行异常检测
 	 */
 	void MonitoringLoop();
+	/**
+	 * @brief 更新当前活动故障码集合（供轮询上报）
+	 * @param alarm_codes 本轮识别到的全部故障码
+	 */
+	void publishImuAlarms(const std::vector<uint16_t>& alarm_codes);
 	ImuStateData imu_state_;
+	AlarmRotation imu_alarm_rotation_; // 惯导故障码轮询上报器
 	std::mutex status_mutex_;
 
 // ------------------------------------------------------------------------
@@ -194,13 +244,19 @@ public:
 private:
 
 	PCStateData pc_state_;
-	std::mutex status_mutex_;	
+	AlarmRotation pc_alarm_rotation_; // 下位机故障码轮询上报器
+	std::mutex status_mutex_;
 	/**
 	 * @brief 主监控循环
 	 *
 	 * 处理PC数据并执行异常检测
 	 */
 	void MonitoringLoop();
+	/**
+	 * @brief 更新当前活动故障码集合（供轮询上报）
+	 * @param alarm_codes 本轮识别到的全部故障码
+	 */
+	void publishPcAlarms(const std::vector<uint16_t>& alarm_codes);
 };
 
 // ==================== 监控系统管理类 ====================

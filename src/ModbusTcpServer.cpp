@@ -1,18 +1,36 @@
+/**
+ * @file    ModbusTcpServer.cpp
+ * @brief   Modbus TCP 服务端实现
+ *
+ * 提供 0x03 读保持寄存器、0x06 写单寄存器、0x10 写多寄存器的 Modbus TCP
+ * 服务；读写事件通过 EventBus（"from_modbus"/"to_modbus"）与控制器交互，
+ * 寄存器区由 modbus_mapping 维护。
+ */
 #include "ModbusTcpServer.h"
 #include <iostream>
 #include <cstring>
 #include <log.h>
 
+/**
+ * @brief 构造函数：订阅 "to_modbus" 事件
+ */
 ModbusServer::ModbusServer(EventBus& bus) : bus_(bus) {
     // 订阅控制命令事件
     bus_.subscribe<ModbusDataEvent>("to_modbus",
         [this](const ModbusDataEvent& event){ returnModbusData(event); });
 }
 
+/** @brief 析构：停止服务并释放 Modbus 资源 */
 ModbusServer::~ModbusServer() {
     stop();
 }
 
+/**
+ * @brief 启动 Modbus TCP 服务
+ * @param port 监听端口
+ * @return 成功返回 true；创建上下文/映射/监听失败返回 false
+ * @note 单客户端模式（max 1 connection），内部阻塞运行 serverLoop
+ */
 bool ModbusServer::start(int port) {
     ctx_ = modbus_new_tcp("192.168.0.200", port);
     if (!ctx_) {
@@ -39,6 +57,9 @@ bool ModbusServer::start(int port) {
     return true;
 }
 
+/**
+ * @brief 停止服务：复位运行标志，回收线程、映射与上下文
+ */
 void ModbusServer::stop() {
     running_ = false;
     if (serverThread_.joinable()) serverThread_.join();
@@ -46,6 +67,10 @@ void ModbusServer::stop() {
     if (ctx_) modbus_free(ctx_);
 }
 
+/**
+ * @brief 服务主循环：等待客户端接入，按功能码分发处理请求，
+ *        客户端断开后回到 accept 状态重新等待
+ */
 void ModbusServer::serverLoop() {
     // int server_socket = modbus_tcp_listen(ctx_, 1);
     // modbus_tcp_accept(ctx_, &listen_fd_);
@@ -65,6 +90,8 @@ void ModbusServer::serverLoop() {
                 uint8_t func_code = query[7];
                 AINFO << "modbus " << std::hex << static_cast<int>(func_code);
                 switch (func_code) {
+                    // 0x03：读保持寄存器——发布 GET 事件，
+                    // 由控制器填充映射寄存器区后统一回帧
                     case 0x03:
                         {
                             uint16_t addr = query[8] << 8 | query[9];
@@ -83,6 +110,7 @@ void ModbusServer::serverLoop() {
                             break;
                         }
 
+                    // 0x06：写单寄存器——回帧后发布 POST 事件（count=1）
                     case 0x06:
                         {
                             uint16_t addr = query[8] << 8 | query[9];
@@ -93,6 +121,7 @@ void ModbusServer::serverLoop() {
                             break;
                         }
 
+                    // 0x10：写多寄存器——回帧后发布 POST 事件
                     case 0x10:
                         {
                             uint16_t addr = query[8] << 8 | query[9];
@@ -117,10 +146,16 @@ void ModbusServer::serverLoop() {
     close(listen_fd_);
 }
 
+/**
+ * @brief "to_modbus" 事件回调：当前版本仅保留接口（打印日志）
+ */
 void ModbusServer::returnModbusData(const ModbusDataEvent &event) {
     AINFO << "return bus";
 }
 
+/**
+ * @brief 将数据区按相邻两字节交换（大小端调整辅助函数）
+ */
 void ModbusServer::changeByteOrder(uint8_t* data, size_t len) {
     // 对每两个字节进行交换
     for (size_t i = 0; i + 1 < len; i += 2)
@@ -131,6 +166,9 @@ void ModbusServer::changeByteOrder(uint8_t* data, size_t len) {
     }
 }
 
+/**
+ * @brief 将寄存器组中的字顺序整体对调（用于多字数据的字序调整）
+ */
 void ModbusServer::changeWordOrder(uint8_t* data, size_t len) {
     if (len <= 2)
         return;
